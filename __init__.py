@@ -20,6 +20,14 @@ its own.  The only writes it can perform are via ``--fix``, which runs
 exactly ``ruff --fix`` and ``ruff format`` — nothing else is ever modified.
 ``hermes pr-ready create-pr`` is the one explicit command that opens a PR,
 and it refuses unless the gate passes first.
+
+From the model tool (``pr_ready_check``) the gate never runs a
+repository's own scripts — ``scripts/check``, ``scripts/run_tests.sh``,
+or the repo's ``.venv`` ruff — unless the repo is on the owner's
+trusted list (``plugins.entries.pr-ready-checker.settings.trusted_repos``
+in Hermes' ``config.yaml``, empty by default). Untrusted repos fall
+back to fixed commands, and repo code that does run sees only a minimal
+environment (no provider keys). See :mod:`pr_ready.trust`.
 """
 
 from __future__ import annotations
@@ -31,6 +39,7 @@ from typing import Any
 try:
     # Normal case: Hermes loads this directory as a package.
     from .pr_ready import draft_pr_body, hook as hook_mod, run_gate
+    from .pr_ready import trust as trust_mod
     from .pr_ready.create_pr import create_pr as create_pr_fn
     from .pr_ready.report import GateReport
 except ImportError:
@@ -38,6 +47,7 @@ except ImportError:
     # plugin root as a package). The absolute imports work once this
     # directory is on sys.path, which is how the fallback is reached.
     from pr_ready import draft_pr_body, hook as hook_mod, run_gate
+    from pr_ready import trust as trust_mod
     from pr_ready.create_pr import create_pr as create_pr_fn
     from pr_ready.report import GateReport
 
@@ -49,7 +59,10 @@ PR_READY_CHECK_SCHEMA: dict[str, Any] = {
         "added lines, lint, scoped tests, Conventional Commits, PR-body "
         "draft, docs/config drift, and CI status. Returns a JSON gate "
         "report; the branch is PR-ready only when the report says ok. Use "
-        "before committing, pushing, or opening a PR."
+        "before committing, pushing, or opening a PR. The tool never runs "
+        "a repository's own scripts (scripts/check, scripts/run_tests.sh, "
+        "the repo's .venv ruff) unless the repo is on the owner's trusted "
+        "list, and repo code it does run sees only a minimal environment."
     ),
     "parameters": {
         "type": "object",
@@ -102,13 +115,15 @@ def _tool_handler(args: dict) -> str:
         issue = str(args.get("issue") or "")
         report_format = str(args.get("format") or "text")
 
-        report: GateReport = run_gate(cwd=path, strict=strict, fix=fix, full=full, issue=issue)
+        report: GateReport = run_gate(
+            cwd=path, strict=strict, fix=fix, full=full, issue=issue, via_tool=True
+        )
 
         if report_format == "json":
             return report.to_json()
 
         text = report.render_text()
-        draft = draft_pr_body(path, strict=strict, full=full, issue=issue)
+        draft = draft_pr_body(path, strict=strict, full=full, issue=issue, report=report)
         return text + "\n\n--- PR body draft ---\n" + draft
     except Exception as exc:  # never raise out of a tool handler
         return f"pr-ready-checker failed: {exc}"
@@ -251,6 +266,13 @@ def _slash_handler(raw_args: str) -> str:
 
 def register(ctx: Any) -> None:
     """Register the plugin with Hermes."""
+    # Wire the owner's trusted-repos list into the gate: ctx.get_config
+    # reads plugins.entries.<plugin-id>.settings.<key> from config.yaml.
+    # Until register() runs (direct imports, tests) the list is empty
+    # and the gate fails closed on the tool path.
+    reader = getattr(ctx, "get_config", None)
+    if callable(reader):
+        trust_mod.set_config_reader(reader)
     ctx.register_tool(
         name="pr_ready_check",
         toolset="pr_ready",

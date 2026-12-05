@@ -114,6 +114,44 @@ configured, and strips trailing whitespace from the exact lines
 exact command to run. Nothing is ever committed for you, and the gate
 never rewrites code it does not understand.
 
+## Trust: repo scripts and the model tool
+
+When the gate runs from the `pr_ready_check` tool (the model calling
+it), it never executes a repository's own code — `scripts/check`,
+`scripts/run_tests.sh`, or the repo's `.venv` ruff — unless that repo
+is on the owner's trusted list. Untrusted repos fall back to fixed
+commands (`ruff` from PATH or `python -m ruff`, `python -m pytest`),
+and the lint/tests results say so. Repo code that does run (trusted
+repos only) sees a minimal environment — `PATH`, `HOME`, `LANG`,
+`TMPDIR`, `VIRTUAL_ENV`, plus the two pytest variables — so no Hermes
+provider key ever reaches code the plugin does not own.
+
+Trust a repo by adding its path to your Hermes `config.yaml`:
+
+```yaml
+plugins:
+  entries:
+    pr-ready-checker:
+      settings:
+        trusted_repos:
+          - ~/work/my-repo
+```
+
+The list is empty by default (nothing is trusted), is read on every
+gate run so edits apply without a restart, and only the plugin's owner
+can change it — the model cannot trust a repo for itself.
+
+The CLI (`hermes pr-ready`), the `/pr-ready` slash command, and the
+pre-push hook keep running repo scripts as before: those are the owner
+invoking the gate directly, not the model.
+
+Why an allowlist rather than an approval prompt: Hermes does not expose
+a per-project approval prompt to plugin code — approvals are
+host-driven, and plugins can only *provide* an approval transport, not
+ask the host for one from inside a tool handler. The allowlist check is
+a single function (`pr_ready.trust.is_repo_trusted`), so if Hermes
+later offers a prompt API that is the one place to switch.
+
 ## Disclosures
 
 - **Shell-outs:** `git`, `gh`, `ruff`, `pytest`, `scripts/check`,

@@ -79,11 +79,15 @@ def apply_whitespace_fixes(root: Path, merge_base: str) -> tuple[bool, str]:
     )
 
 
-def _run(cmd: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str, str]:
+def _run(
+    cmd: list[str], cwd: Path, timeout: int = 120, env: dict[str, str] | None = None
+) -> tuple[int, str, str]:
     """Run *cmd* (argv list, never through a shell) and return (rc, stdout, stderr).
 
     Missing executables and timeouts are normalised to pseudo exit codes
-    (127 / 124) so callers never have to handle exceptions.
+    (127 / 124) so callers never have to handle exceptions. *env*, when
+    given, replaces the inherited environment (the tool path passes the
+    minimal environment from :mod:`pr_ready.trust`).
     """
     try:
         proc = subprocess.run(
@@ -93,6 +97,7 @@ def _run(cmd: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str, str]:
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
     except FileNotFoundError:
         return (127, "", f"{' '.join(cmd)}: not found")
@@ -101,7 +106,7 @@ def _run(cmd: list[str], cwd: Path, timeout: int = 120) -> tuple[int, str, str]:
     return (proc.returncode, proc.stdout or "", proc.stderr or "")
 
 
-def ruff_argv(cwd: Path) -> list[str] | None:
+def ruff_argv(cwd: Path, *, via_tool: bool = False) -> list[str] | None:
     """Locate ruff for this working tree, as an argv prefix.
 
     Order: a ``ruff`` on PATH, the repo's own ``.venv``, then
@@ -109,16 +114,21 @@ def ruff_argv(cwd: Path) -> list[str] | None:
     fallback matters because the Hermes venv ships ruff while ``ruff``
     is usually not on the user's PATH, so without it lint would SKIP on
     every repo that has ruff configured but no ``scripts/check``.
+
+    When *via_tool* is true (the model called ``pr_ready_check``), the
+    repo's ``.venv`` is never used: it is repo-chosen code, and running
+    it would execute whatever binary the repo ships.
     """
     found = shutil.which("ruff")
     if found:
         return ["ruff"]
-    posix_bin = cwd / ".venv" / "bin" / "ruff"
-    if posix_bin.exists():
-        return [str(posix_bin)]
-    win_bin = cwd / ".venv" / "Scripts" / "ruff.exe"
-    if win_bin.exists():
-        return [str(win_bin)]
+    if not via_tool:
+        posix_bin = cwd / ".venv" / "bin" / "ruff"
+        if posix_bin.exists():
+            return [str(posix_bin)]
+        win_bin = cwd / ".venv" / "Scripts" / "ruff.exe"
+        if win_bin.exists():
+            return [str(win_bin)]
     try:
         probe = subprocess.run(
             [sys.executable, "-m", "ruff", "--version"],
@@ -170,7 +180,7 @@ def ruff_configured(cwd: Path) -> bool:
     return False
 
 
-def apply_ruff_fixes(cwd: Path) -> tuple[bool, str]:
+def apply_ruff_fixes(cwd: Path, *, via_tool: bool = False) -> tuple[bool, str]:
     """Apply the only automatic fixes this gate is allowed to apply.
 
     Safety contract:
@@ -180,20 +190,27 @@ def apply_ruff_fixes(cwd: Path) -> tuple[bool, str]:
       - Never runs anything else, never stages, never commits.
       - Every change is reversible via git (`git diff` / `git checkout --`).
 
+    When *via_tool* is true, ruff is located without the repo's
+    ``.venv`` (see :func:`ruff_argv`) and runs with the minimal
+    environment from :mod:`pr_ready.trust`.
+
     Returns (applied, detail) where *detail* explains what happened.
     """
-    argv = ruff_argv(cwd)
+    from .trust import minimal_env
+
+    argv = ruff_argv(cwd, via_tool=via_tool)
     if argv is None or not ruff_configured(cwd):
         return (False, "ruff not available/configured; skipped")
 
-    check_rc, _check_out, check_err = _run([*argv, "check", "--fix", "."], cwd)
+    env = minimal_env() if via_tool else None
+    check_rc, _check_out, check_err = _run([*argv, "check", "--fix", "."], cwd, env=env)
     if check_rc != 0:
         return (
             False,
             f"ruff check --fix failed (exit {check_rc}): {check_err.strip()[-300:]}",
         )
 
-    fmt_check_rc, _fc_out, _fc_err = _run([*argv, "format", "--check", "."], cwd)
+    fmt_check_rc, _fc_out, _fc_err = _run([*argv, "format", "--check", "."], cwd, env=env)
     if fmt_check_rc == 0:
         return (
             True,
@@ -206,7 +223,7 @@ def apply_ruff_fixes(cwd: Path) -> tuple[bool, str]:
             f"ruff format --check failed (exit {fmt_check_rc}): {_fc_err.strip()[-300:]}",
         )
 
-    fmt_rc, _f_out, fmt_err = _run([*argv, "format", "."], cwd)
+    fmt_rc, _f_out, fmt_err = _run([*argv, "format", "."], cwd, env=env)
     if fmt_rc != 0:
         return (False, f"ruff format failed (exit {fmt_rc}): {fmt_err.strip()[-300:]}")
 

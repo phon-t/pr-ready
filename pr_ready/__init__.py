@@ -17,6 +17,8 @@ def run_gate(
     fix: bool = False,
     full: bool = False,
     issue: str = "",
+    *,
+    via_tool: bool = False,
 ) -> GateReport:
     """Run all pre-PR checks and return a GateReport.
 
@@ -24,6 +26,11 @@ def run_gate(
     debug, lint, tests, commits, pr-body, docs-drift, ci. If ``fix`` is
     true, ruff auto-fixes and trailing-whitespace fixes are applied
     before the lint check runs.
+
+    When ``via_tool`` is true (the model called ``pr_ready_check``),
+    repo-chosen code runs only for repos on the owner's trusted list
+    (see :mod:`pr_ready.trust`), and with a minimal environment. The
+    CLI, slash command and hook call with the default ``False``.
     """
     try:
         info = collect_repo(cwd)
@@ -47,7 +54,7 @@ def run_gate(
     results: list[CheckResult] = []
 
     if fix:
-        applied, detail = fixers.apply_ruff_fixes(info.root)
+        applied, detail = fixers.apply_ruff_fixes(info.root, via_tool=via_tool)
         results.append(
             CheckResult(
                 id="autofix",
@@ -82,8 +89,8 @@ def run_gate(
     )
     results.append(checks.check_secrets(added))
     results.append(checks.check_debug(added, strict=strict))
-    results.append(runners.check_lint(info.root))
-    results.append(runners.check_tests(info.root, changed, full=full))
+    results.append(runners.check_lint(info.root, via_tool=via_tool))
+    results.append(runners.check_tests(info.root, changed, full=full, via_tool=via_tool))
     results.append(checks.check_commits(info))
 
     issue_ref = issue or checks.infer_issue_ref(info)
@@ -111,8 +118,13 @@ def draft_pr_body(
     strict: bool = False,
     full: bool = False,
     issue: str = "",
+    report: GateReport | None = None,
 ) -> str:
-    """Run the gate and render a Markdown PR body from the report."""
+    """Run the gate and render a Markdown PR body from the report.
+
+    When *report* is given, the draft is built from that report instead
+    of running the gate a second time (the tool handler already ran it).
+    """
     try:
         info = collect_repo(cwd)
     except GitError as exc:
@@ -125,7 +137,8 @@ def draft_pr_body(
         if template_path.is_file()
         else None
     )
-    report = run_gate(cwd, strict=strict, full=full, issue=issue)
+    if report is None:
+        report = run_gate(cwd, strict=strict, full=full, issue=issue)
     # info.commits is newest-first (git log order); the draft reads
     # better oldest-first.
     subjects = [c.subject for c in reversed(info.commits)]

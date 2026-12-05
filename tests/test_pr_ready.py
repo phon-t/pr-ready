@@ -6,6 +6,7 @@ requires no network access, no Hermes installation, and writes nothing
 outside of pytest's tmp dir.
 """
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -17,8 +18,9 @@ import pytest
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_DIR))
 
-from pr_ready import run_gate, git_range, hook as hook_mod  # noqa: E402
+from pr_ready import run_gate, git_range, hook as hook_mod, trust  # noqa: E402
 from pr_ready.report import Severity  # noqa: E402
+from pr_ready.runners import check_lint  # noqa: E402
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -522,3 +524,161 @@ def test_create_pr_calls_gh_on_green(
     argv = creates[0]
     assert argv[argv.index("--title") + 1] == "feat(thing): add thing"
     assert "Fixes #42" in argv[argv.index("--body") + 1]
+
+
+# --- Model-tool trust: gating + minimal env (teknium1 review, #152198) ---
+
+
+def _trust_only(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate register(ctx) having wired an allowlist of just *repo*."""
+    monkeypatch.setattr(
+        trust,
+        "_get_config",
+        lambda key, default=None: [str(repo)] if key == trust.CONFIG_KEY else default,
+    )
+
+
+def _check_script_that_dumps_env(dump: Path) -> str:
+    return (
+        "import json, os\n"
+        f"json.dump(dict(os.environ), open({str(dump)!r}, 'w', encoding='utf-8'))\n"
+    )
+
+
+def _repo_with_marker_check(repo: Path, tmp_path: Path) -> Path:
+    """Branch + committed change + a scripts/check that leaves a marker."""
+    marker = tmp_path / "check-ran.txt"
+    _branch(repo, "fix/42-add-thing")
+    _write(repo, "src/thing.py", "def thing() -> int:\n    return 42\n")
+    _write(
+        repo,
+        "tests/test_thing.py",
+        "from src.thing import thing\n\n\ndef test_thing():\n    assert thing() == 42\n",
+    )
+    _write(
+        repo,
+        "scripts/check",
+        f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+    )
+    _commit(repo, "feat(thing): add thing")
+    return marker
+
+
+def test_tool_path_skips_untrusted_scripts_check(repo: Path, tmp_path: Path) -> None:
+    marker = _repo_with_marker_check(repo, tmp_path)
+
+    result = check_lint(repo, via_tool=True)
+    assert not marker.exists()
+    assert "trusted_repos" in result.detail
+
+    # End to end: the gate never runs the script either, and says why.
+    report = run_gate(cwd=repo, via_tool=True)
+    assert not marker.exists()
+    assert "trusted_repos" in _result(report, "lint").detail
+
+
+def test_tool_path_runs_trusted_scripts_check(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = _repo_with_marker_check(repo, tmp_path)
+    _trust_only(repo, monkeypatch)
+
+    result = check_lint(repo, via_tool=True)
+    assert marker.exists()
+    assert result.severity is Severity.PASS
+
+    marker.unlink()
+    report = run_gate(cwd=repo, via_tool=True)
+    assert marker.exists()
+    assert _result(report, "lint").severity is Severity.PASS
+
+
+def test_cli_path_runs_untrusted_scripts_check(repo: Path, tmp_path: Path) -> None:
+    # The CLI is the owner invoking the gate directly: today's behaviour
+    # is unchanged, no allowlist needed.
+    marker = _repo_with_marker_check(repo, tmp_path)
+
+    result = check_lint(repo)
+    assert marker.exists()
+    assert result.severity is Severity.PASS
+
+
+def test_tool_path_env_narrowing(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = tmp_path / "env-dump.json"
+    _branch(repo, "fix/42-add-thing")
+    _write(repo, "src/thing.py", "def thing() -> int:\n    return 42\n")
+    _write(
+        repo,
+        "tests/test_thing.py",
+        "from src.thing import thing\n\n\ndef test_thing():\n    assert thing() == 42\n",
+    )
+    _write(repo, "scripts/check", _check_script_that_dumps_env(dump))
+    _commit(repo, "feat(thing): add thing")
+    _trust_only(repo, monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-fake-test-key")
+
+    report = run_gate(cwd=repo, via_tool=True)
+    assert _result(report, "lint").severity is Severity.PASS
+    seen = json.loads(dump.read_text(encoding="utf-8"))
+    assert "ANTHROPIC_API_KEY" not in seen
+    assert seen.get("PATH")
+    assert seen.get("PYTHONDONTWRITEBYTECODE") == "1"
+
+
+def test_tool_path_env_narrowing_run_tests_sh(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dump = tmp_path / "env-dump.txt"
+    _branch(repo, "fix/42-add-thing")
+    _write(repo, "src/thing.py", "def thing() -> int:\n    return 42\n")
+    _write(
+        repo,
+        "tests/test_thing.py",
+        "from src.thing import thing\n\n\ndef test_thing():\n    assert thing() == 42\n",
+    )
+    script = _write(repo, "scripts/run_tests.sh", f"#!/bin/bash\nenv > {str(dump)!r}\n")
+    script.chmod(0o755)
+    _commit(repo, "feat(thing): add thing")
+    _trust_only(repo, monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-test-key")
+
+    report = run_gate(cwd=repo, via_tool=True)
+    assert _result(report, "tests").severity is Severity.PASS
+    lines = dump.read_text(encoding="utf-8").splitlines()
+    assert not any(line.startswith("OPENAI_API_KEY=") for line in lines)
+    assert any(line.startswith("PATH=") for line in lines)
+
+
+def test_tool_text_format_runs_gate_once(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _branch(repo, "fix/42-add-thing")
+    _write(repo, "src/thing.py", "def thing() -> int:\n    return 42\n")
+    _write(
+        repo,
+        "tests/test_thing.py",
+        "from src.thing import thing\n\n\ndef test_thing():\n    assert thing() == 42\n",
+    )
+    _commit(repo, "feat(thing): add thing")
+
+    spec = importlib.util.spec_from_file_location(
+        "pr_ready_plugin_root", PLUGIN_DIR / "__init__.py"
+    )
+    assert spec is not None and spec.loader is not None
+    root_mod = importlib.util.module_from_spec(spec)
+    sys.modules["pr_ready_plugin_root"] = root_mod
+    spec.loader.exec_module(root_mod)
+
+    calls: list[int] = []
+    real_run_gate = run_gate
+
+    def counting_run_gate(*args, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append(1)
+        return real_run_gate(*args, **kwargs)
+
+    monkeypatch.setattr("pr_ready.run_gate", counting_run_gate)
+    monkeypatch.setattr(root_mod, "run_gate", counting_run_gate)
+
+    text = root_mod._tool_handler({"path": str(repo), "format": "text"})
+    assert len(calls) == 1
+    assert "--- PR body draft ---" in text

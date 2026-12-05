@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .fixers import ruff_argv
 from .report import CheckResult, Severity
+from .trust import is_repo_trusted, minimal_env
 
 _LINT_TIMEOUT = 600
 _RUFF_TIMEOUT = 300
@@ -74,53 +75,79 @@ def _ruff_configured(repo: Path) -> bool:
     return False
 
 
-def _ruff_bin(repo: Path) -> list[str] | None:
+def _ruff_bin(repo: Path, *, via_tool: bool = False) -> list[str] | None:
     """Locate ruff as an argv prefix (see fixers.ruff_argv)."""
-    return ruff_argv(repo)
+    return ruff_argv(repo, via_tool=via_tool)
 
 
-def check_lint(repo: Path) -> CheckResult:
-    """Run linting: repo scripts/check if present, else ruff if configured."""
+def check_lint(repo: Path, *, via_tool: bool = False) -> CheckResult:
+    """Run linting: repo scripts/check if present, else ruff if configured.
+
+    When *via_tool* is true (the model called ``pr_ready_check``), a
+    repo's ``scripts/check`` runs only if the repo is on the owner's
+    trusted list (:mod:`pr_ready.trust`); otherwise the check falls back
+    to fixed ruff commands and says so in the detail. Repo code that
+    does run sees only the minimal environment. The CLI, slash command
+    and hook keep today's behaviour (``via_tool=False``).
+    """
     check = repo / "scripts" / "check"
+    skipped_untrusted = False
     if check.exists():
-        rc, stdout, stderr = _run(
-            [sys.executable, "scripts/check"], cwd=repo, timeout=_LINT_TIMEOUT
-        )
-        if rc == 0:
+        if via_tool and not is_repo_trusted(repo):
+            skipped_untrusted = True
+        else:
+            env = minimal_env() if via_tool else None
+            rc, stdout, stderr = _run(
+                [sys.executable, "scripts/check"],
+                cwd=repo,
+                timeout=_LINT_TIMEOUT,
+                env=env,
+            )
+            if rc == 0:
+                return CheckResult(
+                    id="lint",
+                    severity=Severity.PASS,
+                    detail="scripts/check passed",
+                    items=[],
+                    fix="",
+                )
             return CheckResult(
                 id="lint",
-                severity=Severity.PASS,
-                detail="scripts/check passed",
-                items=[],
-                fix="",
+                severity=Severity.FAIL,
+                detail=f"scripts/check failed (exit {rc})",
+                items=_tail(stderr or stdout),
+                fix="python scripts/check",
             )
-        return CheckResult(
-            id="lint",
-            severity=Severity.FAIL,
-            detail=f"scripts/check failed (exit {rc})",
-            items=_tail(stderr or stdout),
-            fix="python scripts/check",
-        )
 
-    ruff = _ruff_bin(repo)
+    ruff = _ruff_bin(repo, via_tool=via_tool)
     if ruff is not None and _ruff_configured(repo):
-        rc, stdout, stderr = _run([*ruff, "check", "."], cwd=repo, timeout=_RUFF_TIMEOUT)
+        env = minimal_env() if via_tool else None
+        rc, stdout, stderr = _run([*ruff, "check", "."], cwd=repo, timeout=_RUFF_TIMEOUT, env=env)
+        note = " (scripts/check skipped: repo not in trusted_repos)" if skipped_untrusted else ""
         if rc == 0:
             return CheckResult(
                 id="lint",
                 severity=Severity.PASS,
-                detail="ruff check passed",
+                detail=f"ruff check passed{note}",
                 items=[],
                 fix="",
             )
         return CheckResult(
             id="lint",
             severity=Severity.FAIL,
-            detail=f"ruff check failed (exit {rc})",
+            detail=f"ruff check failed (exit {rc}){note}",
             items=_tail(stdout + stderr),
             fix="ruff check --fix .",
         )
 
+    if skipped_untrusted:
+        return CheckResult(
+            id="lint",
+            severity=Severity.SKIP,
+            detail="scripts/check skipped: repo not in trusted_repos; no ruff configured",
+            items=[],
+            fix="trust this repo in config.yaml, or add ruff",
+        )
     return CheckResult(
         id="lint",
         severity=Severity.SKIP,
@@ -165,8 +192,18 @@ def map_test_files(repo: Path, changed: list[str]) -> list[str]:
     return result
 
 
-def check_tests(repo: Path, changed: list[str], full: bool = False) -> CheckResult:
-    """Run the test suite: targeted files for changed code, or all of tests/."""
+def check_tests(
+    repo: Path, changed: list[str], full: bool = False, *, via_tool: bool = False
+) -> CheckResult:
+    """Run the test suite: targeted files for changed code, or all of tests/.
+
+    When *via_tool* is true (the model called ``pr_ready_check``), a
+    repo's ``scripts/run_tests.sh`` runs only if the repo is on the
+    owner's trusted list (:mod:`pr_ready.trust`); otherwise the check
+    runs ``python -m pytest`` directly and says so in the detail. Repo
+    code that does run sees only the minimal environment. The CLI, slash
+    command and hook keep today's behaviour (``via_tool=False``).
+    """
     if full:
         files: list[str] = ["tests/"] if (repo / "tests").is_dir() else []
         if not files:
@@ -196,8 +233,13 @@ def check_tests(repo: Path, changed: list[str], full: bool = False) -> CheckResu
                 fix="",
             )
 
+    skipped_untrusted = False
     if (repo / "scripts" / "run_tests.sh").exists():
-        cmd: list[str] = ["bash", "scripts/run_tests.sh", *files]
+        if via_tool and not is_repo_trusted(repo):
+            skipped_untrusted = True
+            cmd = [sys.executable, "-m", "pytest", "-q", *files]
+        else:
+            cmd = ["bash", "scripts/run_tests.sh", *files]
     else:
         cmd = [sys.executable, "-m", "pytest", "-q", *files]
 
@@ -205,17 +247,29 @@ def check_tests(repo: Path, changed: list[str], full: bool = False) -> CheckResu
     # writes .pytest_cache/ or __pycache__ would fail the *next* gate run's
     # clean-tree check. PYTEST_ADDOPTS is honoured by pytest even when it is
     # launched through a wrapper script such as run_tests.sh.
-    test_env = {
-        **os.environ,
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTEST_ADDOPTS": "-p no:cacheprovider",
-    }
+    #
+    # On the tool path the environment is minimal (see pr_ready.trust):
+    # repo code must never see the agent's provider keys. The CLI, slash
+    # command and hook keep the full environment, as before.
+    if via_tool:
+        test_env = minimal_env()
+    else:
+        test_env = {
+            **os.environ,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTEST_ADDOPTS": "-p no:cacheprovider",
+        }
     rc, stdout, stderr = _run(cmd, cwd=repo, timeout=_TEST_TIMEOUT, env=test_env)
+    note = (
+        " (scripts/run_tests.sh skipped: repo not in trusted_repos; pytest used instead)"
+        if skipped_untrusted
+        else ""
+    )
     if rc == 0:
         return CheckResult(
             id="tests",
             severity=Severity.PASS,
-            detail=f"tests passed ({len(files)} file(s))",
+            detail=f"tests passed ({len(files)} file(s)){note}",
             items=[],
             fix="",
         )
@@ -233,7 +287,7 @@ def check_tests(repo: Path, changed: list[str], full: bool = False) -> CheckResu
     return CheckResult(
         id="tests",
         severity=Severity.FAIL,
-        detail=f"tests failed (exit {rc})",
+        detail=f"tests failed (exit {rc}){note}",
         items=_tail(stdout + stderr),
         fix="run: " + " ".join(cmd),
     )
