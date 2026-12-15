@@ -9,8 +9,10 @@ scripts as before:
 
 * Repo-chosen code (``scripts/check``, ``scripts/run_tests.sh``, the
   repo's own ``.venv`` ruff) runs only when the repo is on the owner's
-  trusted list. Anything else falls back to fixed commands
-  (``ruff`` on PATH / ``python -m ruff``, ``python -m pytest``).
+  trusted list. Lint falls back to fixed commands (``ruff`` on PATH /
+  ``python -m ruff``); tests are skipped outright for untrusted repos,
+  because even ``python -m pytest`` executes the repository's own
+  tests and conftest files.
 * Repo code that does run sees only a minimal environment — ``PATH``,
   ``HOME``, ``LANG``, ``TMPDIR``, ``VIRTUAL_ENV`` plus the two pytest
   variables — so no Hermes provider key ever reaches code the plugin

@@ -119,9 +119,10 @@ never rewrites code it does not understand.
 When the gate runs from the `pr_ready_check` tool (the model calling
 it), it never executes a repository's own code — `scripts/check`,
 `scripts/run_tests.sh`, or the repo's `.venv` ruff — unless that repo
-is on the owner's trusted list. Untrusted repos fall back to fixed
-commands (`ruff` from PATH or `python -m ruff`, `python -m pytest`),
-and the lint/tests results say so. Repo code that does run (trusted
+is on the owner's trusted list. For untrusted repos, lint falls back
+to fixed commands (`ruff` from PATH or `python -m ruff`) and tests
+are skipped outright — even `python -m pytest` would execute the
+repo's own tests and conftest files. The lint/tests results say so. Repo code that does run (trusted
 repos only) sees a minimal environment — `PATH`, `HOME`, `LANG`,
 `TMPDIR`, `VIRTUAL_ENV`, plus the two pytest variables — so no Hermes
 provider key ever reaches code the plugin does not own.

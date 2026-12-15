@@ -197,12 +197,15 @@ def check_tests(
 ) -> CheckResult:
     """Run the test suite: targeted files for changed code, or all of tests/.
 
-    When *via_tool* is true (the model called ``pr_ready_check``), a
-    repo's ``scripts/run_tests.sh`` runs only if the repo is on the
-    owner's trusted list (:mod:`pr_ready.trust`); otherwise the check
-    runs ``python -m pytest`` directly and says so in the detail. Repo
-    code that does run sees only the minimal environment. The CLI, slash
-    command and hook keep today's behaviour (``via_tool=False``).
+    When *via_tool* is true (the model called ``pr_ready_check``), tests
+    run only if the repo is on the owner's trusted list
+    (:mod:`pr_ready.trust`). For an untrusted repo the check is skipped
+    outright — there is no safe fallback, because even a fixed
+    ``python -m pytest`` executes the repository's own tests and
+    conftest files, and a reduced environment does not isolate that
+    code from local files. Repo code that does run sees only the
+    minimal environment. The CLI, slash command and hook keep today's
+    behaviour (``via_tool=False``).
     """
     if full:
         files: list[str] = ["tests/"] if (repo / "tests").is_dir() else []
@@ -233,13 +236,20 @@ def check_tests(
                 fix="",
             )
 
-    skipped_untrusted = False
+    if via_tool and not is_repo_trusted(repo):
+        return CheckResult(
+            id="tests",
+            severity=Severity.SKIP,
+            detail=(
+                "tests skipped: repo not in trusted_repos "
+                "(running them would execute repo code)"
+            ),
+            items=[],
+            fix="trust this repo in config.yaml, or run the tests yourself",
+        )
+
     if (repo / "scripts" / "run_tests.sh").exists():
-        if via_tool and not is_repo_trusted(repo):
-            skipped_untrusted = True
-            cmd = [sys.executable, "-m", "pytest", "-q", *files]
-        else:
-            cmd = ["bash", "scripts/run_tests.sh", *files]
+        cmd = ["bash", "scripts/run_tests.sh", *files]
     else:
         cmd = [sys.executable, "-m", "pytest", "-q", *files]
 
@@ -260,16 +270,11 @@ def check_tests(
             "PYTEST_ADDOPTS": "-p no:cacheprovider",
         }
     rc, stdout, stderr = _run(cmd, cwd=repo, timeout=_TEST_TIMEOUT, env=test_env)
-    note = (
-        " (scripts/run_tests.sh skipped: repo not in trusted_repos; pytest used instead)"
-        if skipped_untrusted
-        else ""
-    )
     if rc == 0:
         return CheckResult(
             id="tests",
             severity=Severity.PASS,
-            detail=f"tests passed ({len(files)} file(s)){note}",
+            detail=f"tests passed ({len(files)} file(s))",
             items=[],
             fix="",
         )
@@ -287,7 +292,7 @@ def check_tests(
     return CheckResult(
         id="tests",
         severity=Severity.FAIL,
-        detail=f"tests failed (exit {rc}){note}",
+        detail=f"tests failed (exit {rc})",
         items=_tail(stdout + stderr),
         fix="run: " + " ".join(cmd),
     )

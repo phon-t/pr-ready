@@ -20,7 +20,7 @@ sys.path.insert(0, str(PLUGIN_DIR))
 
 from pr_ready import run_gate, git_range, hook as hook_mod, trust  # noqa: E402
 from pr_ready.report import Severity  # noqa: E402
-from pr_ready.runners import check_lint  # noqa: E402
+from pr_ready.runners import check_lint, check_tests  # noqa: E402
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -599,6 +599,83 @@ def test_cli_path_runs_untrusted_scripts_check(repo: Path, tmp_path: Path) -> No
     marker = _repo_with_marker_check(repo, tmp_path)
 
     result = check_lint(repo)
+    assert marker.exists()
+    assert result.severity is Severity.PASS
+
+
+def _repo_with_marker_tests(repo: Path, tmp_path: Path, *, with_script: bool) -> Path:
+    """Branch + change + a test (and optionally run_tests.sh) leaving markers.
+
+    The test file itself writes the marker at import time, so the marker
+    proves pytest executed repo code (test/conftest), not just a script.
+    """
+    marker = tmp_path / "tests-ran.txt"
+    _branch(repo, "fix/42-add-thing")
+    _write(repo, "src/thing.py", "def thing() -> int:\n    return 42\n")
+    _write(
+        repo,
+        "tests/test_thing.py",
+        "import pathlib\n"
+        f"pathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n"
+        "from src.thing import thing\n\n\n"
+        "def test_thing():\n    assert thing() == 42\n",
+    )
+    if with_script:
+        script = _write(
+            repo, "scripts/run_tests.sh", f"#!/bin/bash\ntouch {str(marker)!r}\n"
+        )
+        script.chmod(0o755)
+    _commit(repo, "feat(thing): add thing")
+    return marker
+
+
+def test_tool_path_skips_untrusted_tests_with_script(repo: Path, tmp_path: Path) -> None:
+    marker = _repo_with_marker_tests(repo, tmp_path, with_script=True)
+
+    result = check_tests(repo, ["src/thing.py"], via_tool=True)
+    assert not marker.exists()
+    assert result.severity is Severity.SKIP
+    assert "trusted_repos" in result.detail
+
+    report = run_gate(cwd=repo, via_tool=True)
+    assert not marker.exists()
+    assert _result(report, "tests").severity is Severity.SKIP
+    assert "trusted_repos" in _result(report, "tests").detail
+
+
+def test_tool_path_skips_untrusted_tests_without_script(
+    repo: Path, tmp_path: Path
+) -> None:
+    # No run_tests.sh: pytest must not be used as a fallback either,
+    # since it would execute the repo's tests/conftest.
+    marker = _repo_with_marker_tests(repo, tmp_path, with_script=False)
+
+    result = check_tests(repo, ["src/thing.py"], via_tool=True)
+    assert not marker.exists()
+    assert result.severity is Severity.SKIP
+    assert "trusted_repos" in result.detail
+
+    report = run_gate(cwd=repo, via_tool=True)
+    assert not marker.exists()
+    assert _result(report, "tests").severity is Severity.SKIP
+
+
+def test_tool_path_runs_trusted_tests(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = _repo_with_marker_tests(repo, tmp_path, with_script=False)
+    _trust_only(repo, monkeypatch)
+
+    result = check_tests(repo, ["src/thing.py"], via_tool=True)
+    assert marker.exists()
+    assert result.severity is Severity.PASS
+
+
+def test_cli_path_runs_untrusted_tests(repo: Path, tmp_path: Path) -> None:
+    # Owner-invoked path: unchanged, no allowlist needed.
+    marker = _repo_with_marker_tests(repo, tmp_path, with_script=False)
+
+    result = check_tests(repo, ["src/thing.py"])
     assert marker.exists()
     assert result.severity is Severity.PASS
 
