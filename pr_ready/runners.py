@@ -241,8 +241,7 @@ def check_tests(
             id="tests",
             severity=Severity.SKIP,
             detail=(
-                "tests skipped: repo not in trusted_repos "
-                "(running them would execute repo code)"
+                "tests skipped: repo not in trusted_repos (running them would execute repo code)"
             ),
             items=[],
             fix="trust this repo in config.yaml, or run the tests yourself",

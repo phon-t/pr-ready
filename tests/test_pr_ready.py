@@ -654,9 +654,7 @@ def _repo_with_marker_tests(repo: Path, tmp_path: Path, *, with_script: bool) ->
         "def test_thing():\n    assert thing() == 42\n",
     )
     if with_script:
-        script = _write(
-            repo, "scripts/run_tests.sh", f"#!/bin/bash\ntouch {str(marker)!r}\n"
-        )
+        script = _write(repo, "scripts/run_tests.sh", f"#!/bin/bash\ntouch {str(marker)!r}\n")
         script.chmod(0o755)
     _commit(repo, "feat(thing): add thing")
     return marker
@@ -676,9 +674,7 @@ def test_tool_path_skips_untrusted_tests_with_script(repo: Path, tmp_path: Path)
     assert "trusted_repos" in _result(report, "tests").detail
 
 
-def test_tool_path_skips_untrusted_tests_without_script(
-    repo: Path, tmp_path: Path
-) -> None:
+def test_tool_path_skips_untrusted_tests_without_script(repo: Path, tmp_path: Path) -> None:
     # No run_tests.sh: pytest must not be used as a fallback either,
     # since it would execute the repo's tests/conftest.
     marker = _repo_with_marker_tests(repo, tmp_path, with_script=False)
