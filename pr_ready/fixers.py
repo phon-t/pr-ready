@@ -117,7 +117,14 @@ def ruff_argv(cwd: Path, *, via_tool: bool = False) -> list[str] | None:
 
     When *via_tool* is true (the model called ``pr_ready_check``), the
     repo's ``.venv`` is never used: it is repo-chosen code, and running
-    it would execute whatever binary the repo ships.
+    it would execute whatever binary the repo ships. The module
+    fallback is also isolated (``python -I -m ruff``): a plain
+    ``python -m ruff`` run from the project directory would resolve
+    ``ruff`` against that directory first, so a repo shipping its own
+    ``ruff.py`` would get its code executed instead of the real ruff.
+    Isolated mode drops the working directory (and ``PYTHONPATH`` /
+    user site) from the module lookup, so only the interpreter's own
+    installed ruff can be found. The CLI path keeps the plain lookup.
     """
     found = shutil.which("ruff")
     if found:
@@ -129,9 +136,12 @@ def ruff_argv(cwd: Path, *, via_tool: bool = False) -> list[str] | None:
         win_bin = cwd / ".venv" / "Scripts" / "ruff.exe"
         if win_bin.exists():
             return [str(win_bin)]
+    module_argv = (
+        [sys.executable, "-I", "-m", "ruff"] if via_tool else [sys.executable, "-m", "ruff"]
+    )
     try:
         probe = subprocess.run(
-            [sys.executable, "-m", "ruff", "--version"],
+            [*module_argv, "--version"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -140,7 +150,7 @@ def ruff_argv(cwd: Path, *, via_tool: bool = False) -> list[str] | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     if probe.returncode == 0:
-        return [sys.executable, "-m", "ruff"]
+        return module_argv
     return None
 
 

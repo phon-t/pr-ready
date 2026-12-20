@@ -19,6 +19,7 @@ PLUGIN_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_DIR))
 
 from pr_ready import run_gate, git_range, hook as hook_mod, trust  # noqa: E402
+from pr_ready.fixers import ruff_argv  # noqa: E402
 from pr_ready.report import Severity  # noqa: E402
 from pr_ready.runners import check_lint, check_tests  # noqa: E402
 
@@ -423,6 +424,38 @@ def test_ruff_found_via_python_module(repo: Path) -> None:
     assert _result(report, "autofix").severity is Severity.PASS
     assert _result(report, "lint").severity is Severity.PASS
     assert "import os" not in (repo / "greet.py").read_text(encoding="utf-8")
+
+
+def test_tool_path_ruff_module_lookup_is_isolated(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A repo shipping its own ruff.py must never have that module run
+    # on the model-tool path: the fallback lookup is isolated
+    # (`python -I -m ruff`), so the project directory is not searched.
+    marker = tmp_path / "repo-ruff-ran.txt"
+    _write(
+        repo,
+        "ruff.py",
+        f"import pathlib\npathlib.Path({str(marker)!r}).write_text('ran', encoding='utf-8')\n",
+    )
+    # Force the module fallback: no ruff on PATH, no repo .venv.
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+
+    argv = ruff_argv(repo, via_tool=True)
+    assert not marker.exists()
+    if argv is not None:
+        assert argv[1:] == ["-I", "-m", "ruff"]
+        # Running it from inside the repo still must not pick up the
+        # repo's ruff.py.
+        subprocess.run([*argv, "--version"], cwd=repo, capture_output=True, timeout=30)
+        assert not marker.exists()
+
+    # The CLI path keeps the plain (non-isolated) lookup.
+    cli_argv = ruff_argv(repo)
+    if cli_argv is not None:
+        assert cli_argv[1:] == ["-m", "ruff"]
 
 
 def test_build_pr_body_fills_template_sections() -> None:
