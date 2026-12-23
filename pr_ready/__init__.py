@@ -11,6 +11,31 @@ from .report import CheckResult, GateReport, Severity, build_pr_body
 __all__ = ["run_gate", "GateReport", "CheckResult", "Severity", "build_pr_body"]
 
 
+_TEMPLATE_MAX_BYTES = 64 * 1024
+
+
+def _read_pr_template(root: Path) -> str | None:
+    """Read the repo PR template, or None if there is no usable one.
+
+    The template path is repo-chosen, so it must resolve inside the
+    repository (same containment check as the whitespace fixer): a
+    symlinked template pointing outside the repo is treated as no
+    template, rather than leaking an arbitrary readable file into the
+    model context or a public PR body. Oversized templates are also
+    treated as no template.
+    """
+    template_path = root / ".github" / "PULL_REQUEST_TEMPLATE.md"
+    try:
+        resolved = template_path.resolve()
+        if not resolved.is_relative_to(root.resolve()):
+            return None
+        if not resolved.is_file() or resolved.stat().st_size > _TEMPLATE_MAX_BYTES:
+            return None
+        return resolved.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
 def run_gate(
     cwd: str | Path = ".",
     strict: bool = False,
@@ -94,12 +119,7 @@ def run_gate(
     results.append(checks.check_commits(info))
 
     issue_ref = issue or checks.infer_issue_ref(info)
-    template_path = info.root / ".github" / "PULL_REQUEST_TEMPLATE.md"
-    template_text: str | None = (
-        template_path.read_text(encoding="utf-8", errors="replace")
-        if template_path.is_file()
-        else None
-    )
+    template_text = _read_pr_template(info.root)
     results.append(checks.check_pr_body(issue_ref, template_text is not None))
     results.append(checks.check_docs_drift(changed))
     results.append(runners.check_ci(info.root))
@@ -131,12 +151,7 @@ def draft_pr_body(
         return f"Could not collect repo: {exc}"
 
     issue_ref = issue or checks.infer_issue_ref(info)
-    template_path = info.root / ".github" / "PULL_REQUEST_TEMPLATE.md"
-    template_text: str | None = (
-        template_path.read_text(encoding="utf-8", errors="replace")
-        if template_path.is_file()
-        else None
-    )
+    template_text = _read_pr_template(info.root)
     if report is None:
         report = run_gate(cwd, strict=strict, full=full, issue=issue)
     # info.commits is newest-first (git log order); the draft reads

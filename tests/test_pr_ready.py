@@ -788,3 +788,37 @@ def test_tool_text_format_runs_gate_once(repo: Path, monkeypatch: pytest.MonkeyP
     text = root_mod._tool_handler({"path": str(repo), "format": "text"})
     assert len(calls) == 1
     assert "--- PR body draft ---" in text
+
+
+def test_symlinked_pr_template_outside_repo_is_ignored(repo: Path, tmp_path: Path) -> None:
+    """A template symlink escaping the repo must not leak the target file."""
+    from pr_ready import _read_pr_template, draft_pr_body
+
+    secret = tmp_path / "outside-secret.txt"
+    secret.write_text("SECRET-OUTSIDE-REPO\n")
+    github_dir = repo / ".github"
+    github_dir.mkdir()
+    (github_dir / "PULL_REQUEST_TEMPLATE.md").symlink_to(secret)
+
+    assert _read_pr_template(repo) is None
+    assert "SECRET-OUTSIDE-REPO" not in draft_pr_body(cwd=repo)
+
+
+def test_pr_template_inside_repo_is_read(repo: Path) -> None:
+    from pr_ready import _read_pr_template
+
+    github_dir = repo / ".github"
+    github_dir.mkdir()
+    (github_dir / "PULL_REQUEST_TEMPLATE.md").write_text("## Summary\n")
+
+    assert _read_pr_template(repo) == "## Summary\n"
+
+
+def test_oversized_pr_template_is_ignored(repo: Path) -> None:
+    from pr_ready import _TEMPLATE_MAX_BYTES, _read_pr_template
+
+    github_dir = repo / ".github"
+    github_dir.mkdir()
+    (github_dir / "PULL_REQUEST_TEMPLATE.md").write_text("x" * (_TEMPLATE_MAX_BYTES + 1))
+
+    assert _read_pr_template(repo) is None
